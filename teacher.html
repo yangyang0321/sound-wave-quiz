@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>🎲 走格子大挑戰 · 教師控制台</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+  <script src="config.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background-color: #f3f6f4;
+      color: #1f2937;
+    }
+    .btn-press:active { transform: scale(0.97); }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- ==================== 頂部薄荷綠狀態列 ==================== -->
+  <header class="bg-[#d7ede5] border-b border-[#b9dcd0] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-sm">
+    <div class="flex items-center gap-2.5">
+      <span class="text-lg sm:text-xl font-extrabold tracking-wide text-slate-800">🎲 走格子大挑戰 · 教師控制台</span>
+      <span id="modeBadge" class="text-xs px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 font-medium">
+        🟡 正在連線同步頻道...
+      </span>
+    </div>
+    <div class="flex items-center gap-2">
+      <button onclick="copyStudentLink()" class="text-xs bg-white/90 hover:bg-white text-slate-700 border border-slate-300 px-3 py-1.5 rounded-lg font-semibold shadow-sm">
+        📋 複製同學端網址
+      </button>
+    </div>
+  </header>
+
+  <!-- ==================== 主畫面容器 ==================== -->
+  <main id="app" class="flex-1 flex flex-col max-w-7xl w-full mx-auto p-3 sm:p-5"></main>
+
+  <script>
+    function createInitialState() {
+      const teams = {};
+      for (const [id, info] of Object.entries(CONFIG.TEAMS)) {
+        teams[id] = { name: info.name, color: info.color, score: 0, correctCount: 0 };
+      }
+      return {
+        game: {
+          status: "lobby", // lobby | question | reveal | finished
+          currentQIndex: 0,
+          correctAnswer: CONFIG.QUESTIONS[0].answer,
+          scoredForQ: -1,
+          durationMinutes: CONFIG.DEFAULT_MINUTES,
+          endTime: 0,
+          resetNonce: Date.now()
+        },
+        teams,
+        players: {},
+        answers: {}
+      };
+    }
+
+    const LOCAL_KEY = "sound_wave_grid_teacher_v1";
+    let state = createInitialState();
+    let client = null;
+    let isConnected = false;
+    let adminFilterTeam = "all";
+
+    try {
+      const saved = localStorage.getItem(LOCAL_KEY);
+      if (saved) state = JSON.parse(saved);
+    } catch (e) {}
+
+    window.copyStudentLink = function () {
+      const studentUrl = new URL("./", window.location.href).href;
+      navigator.clipboard.writeText(studentUrl).then(() => {
+        alert("已複製同學端網址：\n" + studentUrl);
+      }).catch(() => {
+        prompt("請複製以下網址給同學連線：", studentUrl);
+      });
+    };
+
+    function setBadgeConnected(connected) {
+      isConnected = connected;
+      const badge = document.getElementById("modeBadge");
+      if (connected) {
+        badge.textContent = "🟢 雲端即時連線中（主控台）";
+        badge.className = "text-xs px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold";
+      } else {
+        badge.textContent = "🟡 重新連線中...";
+        badge.className = "text-xs px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 font-medium";
+      }
+    }
+
+    function broadcastState() {
+      localStorage.setItem(LOCAL_KEY, JSON.stringify(state));
+      if (client && isConnected) {
+        client.publish(CONFIG.TOPIC_STATE, JSON.stringify(state), { retain: true, qos: 1 });
+      }
+      render();
+    }
+
+    function initNetwork() {
+      client = mqtt.connect(CONFIG.BROKER_URL, {
+        clientId: "swg_teacher_" + Math.random().toString(16).slice(2, 8),
+        clean: true,
+        reconnectPeriod: 2000
+      });
+
+      client.on("connect", () => {
+        setBadgeConnected(true);
+        client.subscribe(CONFIG.TOPIC_ACTION, { qos: 1 });
+        broadcastState();
+      });
+
+      client.on("reconnect", () => setBadgeConnected(false));
+      client.on("offline", () => setBadgeConnected(false));
+
+      client.on("message", (topic, payload) => {
+        if (topic !== CONFIG.TOPIC_ACTION) return;
+        let data;
+        try {
+          data = JSON.parse(payload.toString());
+        } catch (e) {
+          return;
+        }
+
+        if (data.type === "JOIN" && data.playerId && state.teams[data.teamId]) {
+          const existing = state.players[data.playerId];
+          state.players[data.playerId] = {
+            name: data.name || "同學",
+            teamId: data.teamId,
+            avatarIdx: Number(data.avatarIdx || 0),
+            ready: Boolean(data.ready),
+            score: existing ? existing.score : 0,
+            step: existing ? existing.step : 0,
+            correctCount: existing ? existing.correctCount : 0,
+            joinedAt: data.joinedAt || Date.now()
+          };
+          broadcastState();
+        } else if (data.type === "READY" && data.playerId && state.players[data.playerId]) {
+          state.players[data.playerId].ready = Boolean(data.ready);
+          broadcastState();
+        } else if (data.type === "LEAVE" && data.playerId) {
+          delete state.players[data.playerId];
+          broadcastState();
+        } else if (data.type === "ANSWER" && data.playerId && data.qKey) {
+          const currentQKey = `q_${state.game.currentQIndex}`;
+          if (state.game.status === "question" && data.qKey === currentQKey) {
+            if (!state.answers[currentQKey]) state.answers[currentQKey] = {};
+            if (!state.answers[currentQKey][data.playerId]) {
+              state.answers[currentQKey][data.playerId] = {
+                choice: data.choice,
+                timestamp: data.timestamp || Date.now()
+              };
+              broadcastState();
+            }
+          }
+        }
+      });
+    }
+
+    function formatRemainingTime() {
+      const game = state.game;
+      if (game.status === "lobby" || !game.endTime) {
+        const mins = String(game.durationMinutes || CONFIG.DEFAULT_MINUTES).padStart(2, "0");
+        return `${mins}:00`;
+      }
+      const diffMs = Math.max(0, game.endTime - Date.now());
+      const totalSec = Math.floor(diffMs / 1000);
+      const m = String(Math.floor(totalSec / 60)).padStart(2, "0");
+      const s = String(totalSec % 60).padStart(2, "0");
+      return `${m}:${s}`;
+    }
+
+    setInterval(() => {
+      const timerEl = document.getElementById("countdownDisplay");
+      if (timerEl) timerEl.textContent = formatRemainingTime();
+    }, 1000);
+
+    // =========================================================================
+    // 教師後台控制操作
+    // =========================================================================
+    window.adminSetDuration = function (val) {
+      const mins = Math.max(1, Math.min(60, Number(val) || CONFIG.DEFAULT_MINUTES));
+      state.game.durationMinutes = mins;
+      broadcastState();
+    };
+
+    window.adminStartGame = function () {
+      const idx = state.game.currentQIndex;
+      const defaultAns = CONFIG.QUESTIONS[idx]?.answer || "A";
+      const mins = state.game.durationMinutes || CONFIG.DEFAULT_MINUTES;
+      state.game.status = "question";
+      state.game.correctAnswer = state.game.correctAnswer || defaultAns;
+      state.game.endTime = Date.now() + mins * 60 * 1000;
+      broadcastState();
+    };
+
+    window.adminSetCorrectAnswer = function (ans) {
+      state.game.correctAnswer = ans;
+      broadcastState();
+    };
+
+    window.adminRevealAndScore = function () {
+      const idx = state.game.currentQIndex;
+      const correctAns = state.game.correctAnswer;
+
+      if (state.game.scoredForQ !== idx) {
+        const qKey = `q_${idx}`;
+        const qAnswers = state.answers?.[qKey] || {};
+
+        for (const [playerId, player] of Object.entries(state.players || {})) {
+          if (!player || !state.teams[player.teamId]) continue;
+          const ansObj = qAnswers[playerId];
+          if (!ansObj) continue;
+
+          if (ansObj.choice === correctAns) {
+            player.score = (player.score || 0) + CONFIG.POINTS_CORRECT;
+            player.step = (player.step || 0) + 1;
+            player.correctCount = (player.correctCount || 0) + 1;
+            state.teams[player.teamId].score += CONFIG.POINTS_CORRECT;
+            state.teams[player.teamId].correctCount = (state.teams[player.teamId].correctCount || 0) + 1;
+          } else {
+            player.score = (player.score || 0) + CONFIG.POINTS_WRONG;
+            player.step = Math.max(0, (player.step || 0) - 1);
+            state.teams[player.teamId].score += CONFIG.POINTS_WRONG;
+          }
+        }
+      }
+
+      state.game.status = "reveal";
+      state.game.scoredForQ = idx;
+      broadcastState();
+    };
+
+    window.adminNextQuestion = function () {
+      const nextIdx = state.game.currentQIndex + 1;
+      if (nextIdx >= CONFIG.QUESTIONS.length) {
+        state.game.status = "finished";
+      } else {
+        state.game.status = "question";
+        state.game.currentQIndex = nextIdx;
+        state.game.correctAnswer = CONFIG.QUESTIONS[nextIdx].answer;
+      }
+      broadcastState();
+    };
+
+    window.adminResetScoresOnly = function () {
+      if (!confirm("確定要將所有小組與同學的分數、格子位置歸零，並回到起點等待室嗎？（會保留目前已連線的平板）")) return;
+      for (const [id, info] of Object.entries(CONFIG.TEAMS)) {
+        state.teams[id] = { name: info.name, color: info.color, score: 0, correctCount: 0 };
+      }
+      for (const p of Object.values(state.players || {})) {
+        if (p) {
+          p.score = 0;
+          p.step = 0;
+          p.correctCount = 0;
+          p.ready = false;
+        }
+      }
+      state.answers = {};
+      state.game = {
+        status: "lobby",
+        currentQIndex: 0,
+        correctAnswer: CONFIG.QUESTIONS[0].answer,
+        scoredForQ: -1,
+        durationMinutes: state.game.durationMinutes || CONFIG.DEFAULT_MINUTES,
+        endTime: 0,
+        resetNonce: state.game.resetNonce || Date.now()
+      };
+      broadcastState();
+    };
+
+    window.adminFullReset = function () {
+      if (!confirm("⚠️ 確定要完全重置嗎？這會踢出所有平板並清空所有紀錄！")) return;
+      state = createInitialState();
+      broadcastState();
+    };
+
+    window.setAdminFilter = function (teamId) {
+      adminFilterTeam = teamId;
+      render();
+    };
+
+    // =========================================================================
+    // 畫面渲染
+    // =========================================================================
+    function render() {
+      const app = document.getElementById("app");
+      const game = state.game;
+      const qIdx = game.currentQIndex;
+      const question = CONFIG.QUESTIONS[qIdx] || { title: `第 ${qIdx + 1} 題` };
+      const players = state.players || {};
+      const playerList = Object.entries(players);
+      const qAnswers = state.answers?.[`q_${qIdx}`] || {};
+      const answeredCount = playerList.filter(([pid]) => Boolean(qAnswers[pid])).length;
+      const readyCount = playerList.filter(([, p]) => p && p.ready).length;
+
+      // 計算各組名次
+      const teamEntries = Object.entries(state.teams);
+      const sortedByScore = [...teamEntries].sort((a, b) => b[1].score - a[1].score);
+      const rankMap = {};
+      sortedByScore.forEach(([tid, t], idx) => {
+        if (idx > 0 && t.score === sortedByScore[idx - 1][1].score) {
+          rankMap[tid] = rankMap[sortedByScore[idx - 1][0]];
+        } else {
+          rankMap[tid] = idx + 1;
+        }
+      });
+
+      const activeTeamEntries = teamEntries.filter(([tid]) => playerList.some(([, p]) => p && p.teamId === tid));
+      const displayTeams = activeTeamEntries.length > 0 ? activeTeamEntries : teamEntries.slice(0, 4);
+      const totalGrids = Math.max(CONFIG.QUESTIONS.length, ...playerList.map(([, p]) => Number(p?.step || 0)));
+
+      const filteredPlayers = playerList
+        .filter(([, p]) => p && (adminFilterTeam === "all" || p.teamId === adminFilterTeam))
+        .sort((a, b) => (b[1].score || 0) - (a[1].score || 0));
+
+      app.innerHTML = `
+        <div class="space-y-4">
+          <!-- 1. 頂部控制橫幅 -->
+          <div class="bg-[#d7ede5] border border-[#b9dcd0] rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4 shadow-xs">
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="bg-white/90 border border-slate-200 rounded-xl px-3 py-1.5 flex items-center gap-2">
+                <span class="text-xs font-bold text-slate-600">測驗時間(分鐘)</span>
+                <input type="number" min="1" max="60" value="${game.durationMinutes || CONFIG.DEFAULT_MINUTES}"
+                  onchange="adminSetDuration(this.value)"
+                  class="w-12 text-center font-extrabold text-slate-800 border border-slate-300 rounded-lg py-0.5" />
+              </div>
+
+              ${game.status === "lobby" ? `
+                <button onclick="adminStartGame()" class="btn-press bg-[#e35b4f] hover:bg-[#d64c40] text-white px-5 py-2.5 rounded-xl font-extrabold shadow-sm">
+                  🚀 全員到齊，開始遊戲
+                </button>
+                <span class="text-xs sm:text-sm text-slate-700 font-medium">
+                  已就緒 <strong>${readyCount}</strong> / ${playerList.length} 位同學，按左側按鈕即可開始。
+                </span>
+              ` : ""}
+
+              ${game.status === "question" ? `
+                <button onclick="adminRevealAndScore()" class="btn-press bg-amber-500 hover:bg-amber-400 text-slate-950 px-5 py-2.5 rounded-xl font-extrabold shadow-sm">
+                  ⏹ 停止作答並公布答案（結算走格子）
+                </button>
+                <span class="text-xs sm:text-sm text-slate-700 font-bold">
+                  作答進度：${answeredCount} / ${playerList.length} 台
+                </span>
+              ` : ""}
+
+              ${game.status === "reveal" ? `
+                <button onclick="adminNextQuestion()" class="btn-press bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2.5 rounded-xl font-extrabold shadow-sm">
+                  ${qIdx + 1 >= CONFIG.QUESTIONS.length ? "🏁 查看最終結算" : "⏭ 進入下一題"}
+                </button>
+              ` : ""}
+
+              ${game.status === "finished" ? `
+                <span class="px-4 py-2 rounded-xl bg-emerald-700 text-white font-extrabold text-sm">
+                  🏆 全部題目已結束！可按下方「分數與格子歸零」重新開始
+                </span>
+              ` : ""}
+            </div>
+
+            <!-- 右上角超大倒數計時器 -->
+            <div class="text-right">
+              <div id="countdownDisplay" class="text-3xl sm:text-4xl font-black tracking-wider text-slate-800 leading-none">
+                ${formatRemainingTime()}
+              </div>
+              <div class="text-[11px] text-slate-600 mt-1">
+                第 ${qIdx + 1} / ${CONFIG.QUESTIONS.length} 題 · ${escapeHtml(question.title)}
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. 測試用：指定本題正解 A/B/C/D 與重置列 -->
+          <div class="bg-white border border-slate-200 rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-bold text-slate-600">設定本題正確答案：</span>
+              ${["A", "B", "C", "D"].map(opt => `
+                <button onclick="adminSetCorrectAnswer('${opt}')"
+                  class="w-9 h-9 rounded-lg font-extrabold text-sm transition ${game.correctAnswer === opt ? 'bg-slate-800 text-white shadow' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+                  ${opt}
+                </button>
+              `).join("")}
+              <span class="text-xs text-slate-400 ml-2">（答對前進 1 格 +${CONFIG.POINTS_CORRECT} ／ 答錯退後 1 格 ${CONFIG.POINTS_WRONG}）</span>
+            </div>
+            <div class="flex items-center gap-3 text-xs">
+              <button onclick="adminResetScoresOnly()" class="text-slate-500 hover:text-amber-600 underline font-medium">分數與格子歸零</button>
+              <button onclick="adminFullReset()" class="text-slate-500 hover:text-rose-600 underline font-medium">完全重置（踢出所有平板）</button>
+            </div>
+          </div>
+
+          <!-- 3. 上方小組總分卡片列 -->
+          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            ${displayTeams.map(([tid, team]) => {
+              const memberCount = playerList.filter(([, p]) => p && p.teamId === tid).length;
+              return `
+                <div style="border-top: 4px solid ${team.color};" class="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
+                  <div class="flex items-center justify-between text-xs mb-1">
+                    <span class="font-extrabold text-sm" style="color: ${team.color};">${escapeHtml(team.name)}</span>
+                    <span class="text-slate-400 font-semibold">第 ${rankMap[tid]} 名</span>
+                  </div>
+                  <div class="text-3xl font-black text-slate-800 my-1">
+                    ${team.score} <span class="text-sm font-bold text-slate-500">分</span>
+                  </div>
+                  <div class="flex items-center justify-between text-xs text-slate-500 mt-2 pt-2 border-t border-slate-100">
+                    <span>${memberCount} 位同學</span>
+                    <span>答對 ${team.correctCount || 0} 題</span>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+
+          <!-- 4. 下方雙欄：左「全班走格子棋盤」 + 右「已就緒的同學」 -->
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <div class="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-4 shadow-xs flex flex-col">
+              <div class="flex items-center justify-between mb-3">
+                <h3 class="font-extrabold text-slate-800">🎲 全班走格子進度圖</h3>
+                <span class="text-xs text-slate-400">起點 ➔ 答對往前走 1 格 ➔ 第 ${totalGrids} 格終點 🏁</span>
+              </div>
+
+              <div class="flex-1 bg-[#d7ede5]/65 border border-[#b9dcd0] rounded-2xl p-3 space-y-3 overflow-y-auto">
+                ${displayTeams.map(([tid, team]) => {
+                  const members = playerList.filter(([, p]) => p && p.teamId === tid);
+
+                  let gridCellsHtml = "";
+                  for (let g = 0; g <= totalGrids; g++) {
+                    const herePlayers = members.filter(([, p]) => Math.max(0, Number(p.step || 0)) === g);
+                    const cellLabel = g === 0 ? "起點" : (g === totalGrids ? `第 ${g} 格 🏁` : `第 ${g} 格`);
+                    const isFinish = g === totalGrids;
+                    const isStart = g === 0;
+
+                    gridCellsHtml += `
+                      <div class="min-w-[68px] flex-1 rounded-xl border ${isFinish ? 'bg-amber-50/90 border-amber-300' : isStart ? 'bg-slate-100/90 border-slate-300' : 'bg-white border-emerald-700/20'} p-1.5 flex flex-col items-center justify-between min-h-[76px]">
+                        <span class="text-[10px] font-extrabold ${isFinish ? 'text-amber-700' : 'text-slate-400'}">${cellLabel}</span>
+                        <div class="flex flex-wrap justify-center gap-1 my-auto py-0.5">
+                          ${herePlayers.map(([, p]) => `
+                            <div class="flex flex-col items-center" title="${escapeHtml(p.name)}（目前在第 ${g} 格 / ${p.score || 0} 分）">
+                              ${getPawnSvg(p.avatarIdx, 26)}
+                              <span class="text-[9px] font-bold text-slate-700 bg-slate-100 px-1 rounded max-w-[54px] truncate">${escapeHtml(p.name)}</span>
+                            </div>
+                          `).join("")}
+                        </div>
+                      </div>
+                    `;
+                  }
+
+                  return `
+                    <div class="bg-white/90 border border-emerald-700/15 rounded-xl p-2.5">
+                      <div class="flex items-center justify-between text-xs mb-2">
+                        <span class="font-extrabold" style="color: ${team.color};">${escapeHtml(team.name)}</span>
+                        <span class="text-slate-500 font-semibold">總分 ${team.score} 分</span>
+                      </div>
+
+                      <!-- 橫向一格一格的棋盤軌道 -->
+                      <div class="flex items-stretch gap-1.5 overflow-x-auto pb-1">
+                        ${gridCellsHtml}
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            </div>
+
+            <div class="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-4 shadow-xs flex flex-col">
+              <div class="flex items-center justify-between mb-2">
+                <h3 class="font-extrabold text-slate-800">♟️ 已就緒的同學（${playerList.length}）</h3>
+              </div>
+
+              <div class="flex flex-wrap gap-1.5 mb-3">
+                <button onclick="setAdminFilter('all')"
+                  class="px-2.5 py-1 rounded-lg text-xs font-bold ${adminFilterTeam === 'all' ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+                  全部
+                </button>
+                ${displayTeams.map(([tid, team]) => `
+                  <button onclick="setAdminFilter('${tid}')"
+                    class="px-2.5 py-1 rounded-lg text-xs font-bold ${adminFilterTeam === tid ? 'bg-slate-800 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}">
+                    ${escapeHtml(team.name)}
+                  </button>
+                `).join("")}
+              </div>
+
+              <div class="flex-1 space-y-2 max-h-[340px] overflow-y-auto pr-1">
+                ${filteredPlayers.length === 0 ? `
+                  <div class="text-center text-xs text-slate-400 py-12">尚無同學連線，請讓平板開啟同學端網址並選擇小組</div>
+                ` : filteredPlayers.map(([pid, p], idx) => {
+                  const t = state.teams[p.teamId] || { name: "", color: "#64748b" };
+                  const ans = qAnswers[pid]?.choice;
+                  let ansBadge = p.ready
+                    ? `<span class="text-emerald-600 font-semibold">已就緒</span>`
+                    : `<span class="text-amber-600">準備中</span>`;
+                  if (game.status === "question") {
+                    ansBadge = ans
+                      ? `<span class="text-indigo-600 font-bold">已作答</span>`
+                      : `<span class="text-slate-400">作答中...</span>`;
+                  } else if (game.status === "reveal") {
+                    if (!ans) ansBadge = `<span class="text-slate-400">未作答</span>`;
+                    else if (ans === game.correctAnswer) ansBadge = `<span class="text-emerald-600 font-bold">選 ${ans} (前進 1 格)</span>`;
+                    else ansBadge = `<span class="text-rose-600 font-bold">選 ${ans} (退後 1 格)</span>`;
+                  }
+
+                  return `
+                    <div class="flex items-center justify-between bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2">
+                      <div class="flex items-center gap-2.5 min-w-0">
+                        <span class="text-xs font-extrabold text-slate-400 w-4">${idx + 1}</span>
+                        ${getPawnSvg(p.avatarIdx, 32)}
+                        <div class="min-w-0">
+                          <div class="flex items-center gap-1.5">
+                            <span class="font-bold text-sm text-slate-800 truncate">${escapeHtml(p.name)}</span>
+                            <span class="text-[10px] font-bold px-1.5 py-0.5 rounded text-white shrink-0" style="background-color: ${t.color};">${escapeHtml(t.name)}</span>
+                          </div>
+                          <div class="text-[11px] text-slate-500">
+                            答對 ${p.correctCount || 0} 題 · 目前第 ${p.step || 0} 格 · ${ansBadge}
+                          </div>
+                        </div>
+                      </div>
+                      <div class="text-right shrink-0 ml-2">
+                        <span class="text-base font-black ${p.score < 0 ? 'text-rose-600' : 'text-slate-800'}">${p.score || 0}</span>
+                        <span class="text-[11px] text-slate-400 block leading-none">分</span>
+                      </div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    render();
+    initNetwork();
+  </script>
+</body>
+</html>
