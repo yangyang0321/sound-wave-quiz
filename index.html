@@ -1,307 +1,96 @@
 <!DOCTYPE html>
 <html lang="zh-TW">
 <head>
-	<meta charset="UTF-8" />
-	<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-	<title>物理聲波小組搶答系統</title>
-	<script src="https://cdn.tailwindcss.com"></script>
-	<style>
-		body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif; touch-action: manipulation; }
-		.btn-press:active { transform: scale(0.97); }
-	</style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>物理聲波 · 音速衝刺賽</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background-color: #f3f6f4;
+      color: #1f2937;
+      touch-action: manipulation;
+    }
+    .btn-press:active { transform: scale(0.97); }
+    @keyframes pulseDash {
+      0%, 100% { transform: translateX(0px); }
+      50% { transform: translateX(4px); }
+    }
+    .racer-dash { animation: pulseDash 1.6s ease-in-out infinite; }
+    @keyframes waveFlow {
+      0% { transform: translateX(0); }
+      100% { transform: translateX(-50%); }
+    }
+    .wave-animate { animation: waveFlow 3s linear infinite; }
+  </style>
 </head>
-<body class="bg-slate-900 text-white min-h-screen flex flex-col">
-	<header class="bg-slate-800 border-b border-slate-700 px-4 py-3 flex items-center justify-between">
-		<div class="flex items-center gap-2">
-			<span class="text-xl font-bold tracking-wide text-amber-400">🔊 物理聲波搶答</span>
-			<span id="modeBadge" class="text-xs px-2 py-0.5 rounded bg-slate-700 text-slate-300">連線檢查中...</span>
-		</div>
-		<div class="flex items-center gap-2">
-			<button id="switchToStudentBtn" onclick="switchRole('student')" class="hidden text-xs bg-slate-700 hover:bg-slate-600 px-3 py-1.5 rounded-lg">切換回學生端</button>
-			<button id="switchToAdminBtn" onclick="enterAdmin()" class="text-xs bg-indigo-600 hover:bg-indigo-500 px-3 py-1.5 rounded-lg font-medium">⚙️ 後台統計與控制</button>
-		</div>
-	</header>
-	<main id="app" class="flex-1 flex flex-col max-w-5xl w-full mx-auto p-4"></main>
+<body class="min-h-screen flex flex-col">
 
-	<script type="module">
-		import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-		import { getDatabase, ref, set, update, onValue } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+  <!-- ==================== 頂部薄荷綠狀態列 ==================== -->
+  <header class="bg-[#d7ede5] border-b border-[#b9dcd0] px-4 py-2.5 flex items-center justify-between shadow-sm">
+    <div class="flex items-center gap-2.5">
+      <span id="pageTitle" class="text-lg sm:text-xl font-extrabold tracking-wide text-slate-800">🔊 音速衝刺賽 · 學生頁面</span>
+      <span id="modeBadge" class="text-xs px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 font-medium">
+        🟡 正在連線...
+      </span>
+    </div>
+    <div class="flex items-center gap-2">
+      <button id="switchToStudentBtn" onclick="switchRole('student')" class="hidden text-xs bg-white/90 hover:bg-white text-slate-700 border border-slate-300 px-3 py-1.5 rounded-lg font-semibold shadow-sm">
+        切換回學生端
+      </button>
+      <button id="switchToAdminBtn" onclick="enterAdmin()" class="text-xs bg-slate-800 hover:bg-slate-700 text-white px-3 py-1.5 rounded-lg font-semibold shadow-sm">
+        ⚙️ 教師後台
+      </button>
+    </div>
+  </header>
 
-		const CONFIG = {
-			// 填入 Firebase Realtime Database 網址以啟用跨裝置連線；留空則使用本機多視窗模式。
-			firebaseDatabaseURL: "",
-			POINTS_CORRECT: 100,
-			POINTS_WRONG: -50,
-			ADMIN_PASSWORD: "1234",
-			TEAMS: {
-				team1: "第 1 組", team2: "第 2 組", team3: "第 3 組",
-				team4: "第 4 組", team5: "第 5 組", team6: "第 6 組"
-			},
-			QUESTIONS: [
-				{ id: 1, title: "測試題 1（請直接選擇 A / B / C / D）", answer: "A" },
-				{ id: 2, title: "測試題 2（請直接選擇 A / B / C / D）", answer: "B" },
-				{ id: 3, title: "測試題 3（請直接選擇 A / B / C / D）", answer: "C" },
-				{ id: 4, title: "測試題 4（請直接選擇 A / B / C / D）", answer: "D" },
-				{ id: 5, title: "測試題 5（請直接選擇 A / B / C / D）", answer: "A" }
-			]
-		};
+  <!-- ==================== 主畫面容器 ==================== -->
+  <main id="app" class="flex-1 flex flex-col max-w-7xl w-full mx-auto p-3 sm:p-5"></main>
 
-		function createInitialState() {
-			const teams = {};
-			for (const [id, name] of Object.entries(CONFIG.TEAMS)) teams[id] = { name, score: 0 };
-			return {
-				game: { status: "lobby", currentQIndex: 0, correctAnswer: CONFIG.QUESTIONS[0].answer, scoredForQ: -1 },
-				teams, players: {}, answers: {}
-			};
-		}
+  <script>
+    // =========================================================================
+    // 【1. 參數設定區】未來要改計分規則、倒數時間、小組或聲波題目，都改這裡！
+    // =========================================================================
+    const CONFIG = {
+      // 計分與衝刺距離規則
+      POINTS_CORRECT: 100,   // 答對加分（同時向前衝刺 1 格）
+      POINTS_WRONG: -50,     // 答錯扣分（同時退後 1 格，最低起點 0 格）
+      DEFAULT_MINUTES: 5,    // 預設倒數分鐘數
 
-		let state = createInitialState();
-		const useFirebase = Boolean(CONFIG.firebaseDatabaseURL && CONFIG.firebaseDatabaseURL.startsWith("http"));
-		let db = null;
-		let myRole = sessionStorage.getItem("quiz_role") || "student";
-		let myPlayerId = sessionStorage.getItem("quiz_player_id") || ("dev_" + Math.random().toString(36).slice(2, 8));
-		let myTeamId = sessionStorage.getItem("quiz_team_id") || "";
-		let myDeviceName = sessionStorage.getItem("quiz_device_name") || "";
-		sessionStorage.setItem("quiz_player_id", myPlayerId);
-		const LOCAL_KEY = "sound_wave_quiz_state_v1";
+      // 教師後台進入密碼
+      ADMIN_PASSWORD: "1234",
 
-		function initBackend() {
-			const badge = document.getElementById("modeBadge");
-			if (useFirebase) {
-				badge.textContent = "🟢 雲端多人連線中";
-				badge.className = "text-xs px-2 py-0.5 rounded bg-emerald-900/80 text-emerald-300 border border-emerald-700";
-				const app = initializeApp({ databaseURL: CONFIG.firebaseDatabaseURL });
-				db = getDatabase(app);
-				const rootRef = ref(db, "soundWaveQuiz");
-				onValue(rootRef, (snapshot) => {
-					const val = snapshot.val();
-					if (!val) set(rootRef, createInitialState());
-					else {
-						const initial = createInitialState();
-						state = { game: val.game || initial.game, teams: val.teams || initial.teams, players: val.players || {}, answers: val.answers || {} };
-						render();
-					}
-				});
-			} else {
-				badge.textContent = "🟡 本機模擬模式（請填 Firebase 網址以跨平板）";
-				badge.className = "text-xs px-2 py-0.5 rounded bg-amber-900/80 text-amber-300 border border-amber-700";
-				const saved = localStorage.getItem(LOCAL_KEY);
-				if (saved) state = JSON.parse(saved);
-				else localStorage.setItem(LOCAL_KEY, JSON.stringify(state));
-				window.addEventListener("storage", (event) => {
-					if (event.key === LOCAL_KEY && event.newValue) {
-						state = JSON.parse(event.newValue);
-						render();
-					}
-				});
-				render();
-			}
-		}
+      // 免帳號即時同步頻道
+      BROKER_URL: "wss://broker.emqx.io:8084/mqtt",
+      TOPIC_STATE: "tw-physics-quiz/yangyang0321-sonic-v1/state",
+      TOPIC_ACTION: "tw-physics-quiz/yangyang0321-sonic-v1/action",
 
-		async function writePath(path, data) {
-			if (useFirebase) {
-				const target = path ? `soundWaveQuiz/${path}` : "soundWaveQuiz";
-				await set(ref(db, target), data);
-			} else if (!path) {
-				state = data;
-				localStorage.setItem(LOCAL_KEY, JSON.stringify(state));
-				render();
-			} else {
-				const keys = path.split("/");
-				let target = state;
-				for (let i = 0; i < keys.length - 1; i++) {
-					if (!target[keys[i]]) target[keys[i]] = {};
-					target = target[keys[i]];
-				}
-				if (data === null) delete target[keys[keys.length - 1]];
-				else target[keys[keys.length - 1]] = data;
-				localStorage.setItem(LOCAL_KEY, JSON.stringify(state));
-				render();
-			}
-		}
+      // 小組設定（支援多台平板選同一組，可自由增減組別）
+      TEAMS: {
+        team1: { name: "第 1 組", color: "#ef4444" },
+        team2: { name: "第 2 組", color: "#f59e0b" },
+        team3: { name: "第 3 組", color: "#10b981" },
+        team4: { name: "第 4 組", color: "#3b82f6" },
+        team5: { name: "第 5 組", color: "#8b5cf6" },
+        team6: { name: "第 6 組", color: "#ec4899" },
+        team7: { name: "第 7 組", color: "#14b8a6" },
+        team8: { name: "第 8 組", color: "#f97316" },
+      },
 
-		async function updatePath(path, partialData) {
-			if (useFirebase) await update(ref(db, `soundWaveQuiz/${path}`), partialData);
-			else {
-				const keys = path.split("/");
-				let target = state;
-				for (const key of keys) {
-					if (!target[key]) target[key] = {};
-					target = target[key];
-				}
-				Object.assign(target, partialData);
-				localStorage.setItem(LOCAL_KEY, JSON.stringify(state));
-				render();
-			}
-		}
+      // 題目清單（目前為測試模式，只顯示題號與 A/B/C/D；未來可直接填入聲波題幹）
+      QUESTIONS: [
+        { id: 1, title: "測試題 1（請選擇 A / B / C / D）", answer: "A" },
+        { id: 2, title: "測試題 2（請選擇 A / B / C / D）", answer: "B" },
+        { id: 3, title: "測試題 3（請選擇 A / B / C / D）", answer: "C" },
+        { id: 4, title: "測試題 4（請選擇 A / B / C / D）", answer: "D" },
+        { id: 5, title: "測試題 5（請選擇 A / B / C / D）", answer: "A" },
+      ]
+    };
 
-		function escapeHtml(str) {
-			return String(str).replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
-		}
-
-		window.enterAdmin = function () {
-			const password = prompt("請輸入後台管理密碼（預設 1234）：");
-			if (password === CONFIG.ADMIN_PASSWORD) {
-				myRole = "admin";
-				sessionStorage.setItem("quiz_role", "admin");
-				render();
-			} else if (password !== null) alert("密碼錯誤！");
-		};
-
-		window.switchRole = function (role) {
-			myRole = role;
-			sessionStorage.setItem("quiz_role", role);
-			render();
-		};
-
-		window.joinTeam = async function (teamId) {
-			const input = document.getElementById("deviceNameInput");
-			const deviceName = (input && input.value.trim()) || `平板-${myPlayerId.slice(-3).toUpperCase()}`;
-			myTeamId = teamId;
-			myDeviceName = deviceName;
-			sessionStorage.setItem("quiz_team_id", teamId);
-			sessionStorage.setItem("quiz_device_name", deviceName);
-			await writePath(`players/${myPlayerId}`, { name: deviceName, teamId, joinedAt: Date.now() });
-		};
-
-		window.leaveTeam = async function () {
-			if (myPlayerId) await writePath(`players/${myPlayerId}`, null);
-			myTeamId = "";
-			sessionStorage.removeItem("quiz_team_id");
-			render();
-		};
-
-		window.submitAnswer = async function (choice) {
-			if (state.game.status !== "question") return;
-			const qKey = `q_${state.game.currentQIndex}`;
-			if (state.answers?.[qKey]?.[myPlayerId]) return;
-			await writePath(`answers/${qKey}/${myPlayerId}`, { choice, timestamp: Date.now() });
-		};
-
-		window.adminStartQuestion = async function () {
-			const idx = state.game.currentQIndex;
-			const answer = CONFIG.QUESTIONS[idx]?.answer || "A";
-			await updatePath("game", { status: "question", correctAnswer: state.game.correctAnswer || answer });
-		};
-
-		window.adminSetCorrectAnswer = async function (answer) {
-			await updatePath("game", { correctAnswer: answer });
-		};
-
-		window.adminRevealAndScore = async function () {
-			const idx = state.game.currentQIndex;
-			const correctAnswer = state.game.correctAnswer;
-			if (state.game.scoredForQ !== idx) {
-				const qAnswers = state.answers?.[`q_${idx}`] || {};
-				const updatedTeams = JSON.parse(JSON.stringify(state.teams));
-				for (const [playerId, player] of Object.entries(state.players || {})) {
-					if (!player || !updatedTeams[player.teamId]) continue;
-					const answer = qAnswers[playerId];
-					if (!answer) continue;
-					updatedTeams[player.teamId].score += answer.choice === correctAnswer ? CONFIG.POINTS_CORRECT : CONFIG.POINTS_WRONG;
-				}
-				await writePath("teams", updatedTeams);
-			}
-			await updatePath("game", { status: "reveal", scoredForQ: idx });
-		};
-
-		window.adminNextQuestion = async function () {
-			const nextIdx = state.game.currentQIndex + 1;
-			if (nextIdx >= CONFIG.QUESTIONS.length) await updatePath("game", { status: "finished" });
-			else await updatePath("game", { status: "question", currentQIndex: nextIdx, correctAnswer: CONFIG.QUESTIONS[nextIdx].answer });
-		};
-
-		window.adminResetScoresOnly = async function () {
-			if (!confirm("確定要將所有小組分數歸零並回到第 1 題等待室嗎？（會保留目前已連線的平板）")) return;
-			const teams = {};
-			for (const [id, name] of Object.entries(CONFIG.TEAMS)) teams[id] = { name, score: 0 };
-			await writePath("teams", teams);
-			await writePath("answers", {});
-			await writePath("game", { status: "lobby", currentQIndex: 0, correctAnswer: CONFIG.QUESTIONS[0].answer, scoredForQ: -1 });
-		};
-
-		window.adminFullReset = async function () {
-			if (confirm("⚠️ 確定要完全重置嗎？這會踢出所有平板並清空所有分數！")) await writePath("", createInitialState());
-		};
-
-		function render() {
-			const app = document.getElementById("app");
-			const studentButton = document.getElementById("switchToStudentBtn");
-			const adminButton = document.getElementById("switchToAdminBtn");
-			if (myRole === "admin") {
-				studentButton.classList.remove("hidden");
-				adminButton.classList.add("hidden");
-				app.innerHTML = renderAdminView();
-			} else {
-				studentButton.classList.add("hidden");
-				adminButton.classList.remove("hidden");
-				app.innerHTML = renderStudentView();
-			}
-		}
-
-		function renderStudentView() {
-			const joined = myTeamId && state.players?.[myPlayerId];
-			if (!joined) {
-				const teamButtons = Object.entries(state.teams).map(([id, team]) => {
-					const count = Object.values(state.players || {}).filter(player => player && player.teamId === id).length;
-					return `<button onclick="joinTeam('${id}')" class="btn-press bg-slate-800 hover:bg-slate-700 border-2 border-slate-600 hover:border-amber-400 rounded-2xl p-6 flex flex-col items-center justify-center transition"><span class="text-2xl font-bold text-white mb-1">${escapeHtml(team.name)}</span><span class="text-xs text-slate-400">目前連線：${count} 台平板</span></button>`;
-				}).join("");
-				return `<div class="flex-1 flex flex-col justify-center max-w-xl mx-auto w-full"><div class="bg-slate-800/80 border border-slate-700 rounded-2xl p-6 shadow-xl"><h1 class="text-2xl font-bold text-center text-amber-400 mb-2">加入小組準備答題</h1><p class="text-sm text-slate-400 text-center mb-6">答對 +${CONFIG.POINTS_CORRECT} 分 ／ 答錯 ${CONFIG.POINTS_WRONG} 分</p><label class="block text-sm text-slate-300 mb-1">平板名稱（選填，方便老師辨識）</label><input id="deviceNameInput" type="text" value="${escapeHtml(myDeviceName)}" placeholder="例如：第一組-平板A" class="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-3 text-white mb-6 focus:outline-none focus:border-amber-400" /><label class="block text-sm text-slate-300 mb-3">請點擊選擇你們的小組：</label><div class="grid grid-cols-2 sm:grid-cols-3 gap-3">${teamButtons}</div></div></div>`;
-			}
-
-			const team = state.teams[myTeamId] || { name: "未知小組", score: 0 };
-			const game = state.game;
-			const idx = game.currentQIndex;
-			const question = CONFIG.QUESTIONS[idx] || { title: `第 ${idx + 1} 題` };
-			const answer = state.answers?.[`q_${idx}`]?.[myPlayerId];
-			const topCard = `<div class="bg-slate-800 border border-slate-700 rounded-2xl px-5 py-3 mb-4 flex items-center justify-between"><div><span class="text-xs text-slate-400 block">所屬小組（${escapeHtml(myDeviceName)}）</span><span class="text-xl font-bold text-amber-400">${escapeHtml(team.name)}</span></div><div class="text-right"><span class="text-xs text-slate-400 block">小組目前總分</span><span class="text-2xl font-extrabold ${team.score < 0 ? "text-rose-400" : "text-emerald-400"}">${team.score} 分</span></div></div>`;
-
-			if (game.status === "lobby") {
-				const count = Object.keys(state.players || {}).length;
-				return `${topCard}<div class="flex-1 flex flex-col items-center justify-center bg-slate-800/60 border border-slate-700 rounded-2xl p-8 text-center"><div class="text-5xl mb-4 animate-bounce">⏳</div><h2 class="text-2xl font-bold mb-2">已準備就緒！</h2><p class="text-slate-300 mb-6">請等待所有小組連線完成，老師按下「開始答題」後畫面將自動切換。</p><div class="text-sm text-slate-400 bg-slate-900 px-4 py-2 rounded-full mb-6">目前全場已連線平板：<strong class="text-white">${count}</strong> 台</div><button onclick="leaveTeam()" class="text-xs text-slate-400 underline hover:text-white">重新選擇小組</button></div>`;
-			}
-			if (game.status === "question") {
-				if (answer) return `${topCard}<div class="flex-1 flex flex-col items-center justify-center bg-slate-800 border border-slate-700 rounded-2xl p-8 text-center"><div class="text-sm text-amber-400 font-semibold mb-2">第 ${idx + 1} / ${CONFIG.QUESTIONS.length} 題</div><div class="w-24 h-24 rounded-full bg-indigo-600 flex items-center justify-center text-5xl font-black mb-4 shadow-lg">${escapeHtml(answer.choice)}</div><h2 class="text-2xl font-bold mb-2">已送出答案！</h2><p class="text-slate-400">答案已鎖定，請等待老師公布正確答案與結算分數...</p></div>`;
-				const options = [
-					{ key: "A", symbol: "▲", bg: "bg-rose-600 hover:bg-rose-500 border-rose-400" },
-					{ key: "B", symbol: "◆", bg: "bg-blue-600 hover:bg-blue-500 border-blue-400" },
-					{ key: "C", symbol: "●", bg: "bg-amber-500 hover:bg-amber-400 border-amber-300 text-slate-950" },
-					{ key: "D", symbol: "■", bg: "bg-emerald-600 hover:bg-emerald-500 border-emerald-400" }
-				];
-				return `${topCard}<div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 mb-4 text-center"><span class="text-xs uppercase tracking-wider text-amber-400 font-bold">第 ${idx + 1} / ${CONFIG.QUESTIONS.length} 題</span><h2 class="text-xl sm:text-2xl font-bold mt-1">${escapeHtml(question.title)}</h2></div><div class="flex-1 grid grid-cols-2 gap-4">${options.map(option => `<button onclick="submitAnswer('${option.key}')" class="btn-press ${option.bg} border-b-4 rounded-2xl flex flex-col items-center justify-center min-h-[140px] shadow-lg transition"><span class="text-2xl opacity-80 mb-1">${option.symbol}</span><span class="text-6xl font-black">${option.key}</span></button>`).join("")}</div>`;
-			}
-			if (game.status === "reveal") {
-				let result;
-				if (!answer) result = `<div class="text-5xl mb-3">😶</div><h2 class="text-2xl font-bold text-slate-300 mb-1">本題未作答</h2><p class="text-lg text-slate-400">小組分數變動：0 分</p>`;
-				else if (answer.choice === game.correctAnswer) result = `<div class="text-6xl mb-3">🎉</div><h2 class="text-3xl font-black text-emerald-400 mb-1">答對了！</h2><p class="text-xl font-bold text-emerald-300">為【${escapeHtml(team.name)}】+${CONFIG.POINTS_CORRECT} 分</p>`;
-				else result = `<div class="text-6xl mb-3">💥</div><h2 class="text-3xl font-black text-rose-400 mb-1">答錯了！</h2><p class="text-xl font-bold text-rose-300">【${escapeHtml(team.name)}】${CONFIG.POINTS_WRONG} 分</p><p class="text-sm text-slate-400 mt-2">你們選了 ${escapeHtml(answer.choice)}，正確答案是 <strong class="text-white">${escapeHtml(game.correctAnswer)}</strong></p>`;
-				return `${topCard}<div class="flex-1 flex flex-col items-center justify-center bg-slate-800 border border-slate-700 rounded-2xl p-8 text-center"><div class="text-sm text-slate-400 mb-4">第 ${idx + 1} 題正解：<span class="text-amber-400 font-bold text-lg">${escapeHtml(game.correctAnswer)}</span></div>${result}<p class="text-xs text-slate-500 mt-8">請等待老師進入下一題...</p></div>`;
-			}
-			return `${topCard}<div class="flex-1 flex flex-col items-center justify-center bg-slate-800 border border-slate-700 rounded-2xl p-8 text-center"><div class="text-6xl mb-4">🏆</div><h2 class="text-3xl font-bold text-amber-400 mb-2">測驗結束！</h2><p class="text-slate-300">請看大螢幕後台的小組最終總分統計！</p></div>`;
-		}
-
-		function renderAdminView() {
-			const game = state.game;
-			const idx = game.currentQIndex;
-			const question = CONFIG.QUESTIONS[idx] || { title: `第 ${idx + 1} 題` };
-			const players = state.players || {};
-			const playerList = Object.entries(players);
-			const answers = state.answers?.[`q_${idx}`] || {};
-			const answeredCount = playerList.filter(([id]) => Boolean(answers[id])).length;
-			const teams = Object.entries(state.teams).sort((a, b) => b[1].score - a[1].score);
-			const labels = { lobby: "⏳ 等待小組連線中", question: "🔥 開放作答中", reveal: "📊 已公布答案並結算", finished: "🏆 全部題目已結束" };
-			return `<div class="space-y-6"><div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 shadow-lg"><div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-700 pb-4 mb-4"><div><span class="text-xs px-2.5 py-1 rounded-full bg-indigo-900 text-indigo-200 font-semibold">${labels[game.status]}</span><h2 class="text-xl font-bold mt-2">目前進度：第 ${idx + 1} / ${CONFIG.QUESTIONS.length} 題 — ${escapeHtml(question.title)}</h2></div><div class="text-right"><div class="text-sm text-slate-400">本題作答進度</div><div class="text-2xl font-black text-amber-400">${answeredCount} / ${playerList.length} 台</div></div></div><div class="flex flex-wrap items-center justify-between gap-4 bg-slate-900/80 p-3 rounded-xl mb-4"><div class="flex items-center gap-2"><span class="text-sm text-slate-300 font-medium">設定本題正確答案：</span>${["A", "B", "C", "D"].map(option => `<button onclick="adminSetCorrectAnswer('${option}')" class="w-10 h-10 rounded-lg font-bold transition ${game.correctAnswer === option ? "bg-amber-400 text-slate-950 ring-2 ring-white" : "bg-slate-700 text-slate-300 hover:bg-slate-600"}">${option}</button>`).join("")}</div><div class="flex flex-wrap gap-2">${game.status === "lobby" ? `<button onclick="adminStartQuestion()" class="bg-emerald-600 hover:bg-emerald-500 px-5 py-2.5 rounded-xl font-bold shadow">▶ 開始第 1 題</button>` : ""}${game.status === "question" ? `<button onclick="adminRevealAndScore()" class="bg-amber-500 hover:bg-amber-400 text-slate-950 px-5 py-2.5 rounded-xl font-bold shadow">⏹ 停止作答並公布答案（結算分數）</button>` : ""}${game.status === "reveal" ? `<button onclick="adminNextQuestion()" class="bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 rounded-xl font-bold shadow">${idx + 1 >= CONFIG.QUESTIONS.length ? "🏁 查看最終結算" : "⏭ 進入下一題"}</button>` : ""}</div></div><div class="flex justify-end gap-3 text-xs"><button onclick="adminResetScoresOnly()" class="text-slate-400 hover:text-amber-300 underline">分數歸零（保留連線平板）</button><button onclick="adminFullReset()" class="text-slate-400 hover:text-rose-400 underline">完全重置（踢出所有平板）</button></div></div><div class="bg-slate-800 border border-slate-700 rounded-2xl p-5 shadow-lg"><h3 class="text-lg font-bold text-amber-400 mb-4">📊 各小組即時總分統計（答對 +${CONFIG.POINTS_CORRECT} ／ 答錯 ${CONFIG.POINTS_WRONG}）</h3><div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">${teams.map(([teamId, team], rank) => {
-				const teamPlayers = playerList.filter(([, player]) => player && player.teamId === teamId);
-				return `<div class="bg-slate-900 border ${rank === 0 && team.score > 0 ? "border-amber-400" : "border-slate-700"} rounded-xl p-4"><div class="flex items-center justify-between mb-2"><span class="font-bold text-lg">${rank === 0 && team.score > 0 ? "👑 " : ""}${escapeHtml(team.name)}</span><span class="text-2xl font-black ${team.score < 0 ? "text-rose-400" : "text-emerald-400"}">${team.score} 分</span></div><div class="text-xs text-slate-400 space-y-1 border-t border-slate-800 pt-2">${teamPlayers.length === 0 ? `<div class="text-slate-600">尚無平板加入此組</div>` : teamPlayers.map(([id, player]) => {
-					const choice = answers[id]?.choice;
-					let status = `<span class="text-slate-500">未作答</span>`;
-					if (choice) status = game.status === "question" ? `<span class="text-indigo-400 font-semibold">已作答</span>` : `<span class="${choice === game.correctAnswer ? "text-emerald-400" : "text-rose-400"} font-bold">選 ${escapeHtml(choice)} (${choice === game.correctAnswer ? "+" + CONFIG.POINTS_CORRECT : CONFIG.POINTS_WRONG})</span>`;
-					return `<div class="flex justify-between"><span>📱 ${escapeHtml(player.name)}</span>${status}</div>`;
-				}).join("")}</div></div>`;
-			}).join("")}</div></div></div>`;
-		}
-
-		initBackend();
-	</script>
-</body>
-</html>
+    // 可愛聲波精靈 SVG 產生器（戴耳機的聲波小精靈）
+    const RACER_PALETTES = [
+      { body: "#10b981", visor: "#ecfdf5", phone: "#047857", name: "聲波綠" },
+      { body: "#3b82f6", visor: "#eff6ff", phone: "#1d4ed8", name: "超音藍" },
+      { body: "#f59e
